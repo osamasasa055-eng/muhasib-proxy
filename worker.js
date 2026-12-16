@@ -31,6 +31,23 @@ const json = (status, body) => new Response(JSON.stringify(body), {
 });
 const err = (status, error) => json(status, { success: false, error });
 
+// رمز جهاز العميل DEV-XXXX-XXXX: يُحفظ مع طلب الترخيص فيولّد
+// الاعتماد رقمًا مربوطًا بذلك الجهاز فقط.
+const normalizeDeviceCode = (v) => {
+  const clean = s(v).toUpperCase().replace(/[^0-9A-Z]/g, '');
+  const body = clean.startsWith('DEV') ? clean.slice(3) : clean;
+  if (!/^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{8}$/.test(body)) return '';
+  return `DEV-${body.slice(0, 4)}-${body.slice(4, 8)}`;
+};
+let deviceColumnReady = false;
+async function ensureDeviceColumn(db) {
+  if (deviceColumnReady) return;
+  try {
+    await db.prepare('ALTER TABLE license_requests ADD COLUMN device_code TEXT').run();
+  } catch (_) { /* العمود موجود أصلًا */ }
+  deviceColumnReady = true;
+}
+
 async function isAdmin(req, env) {
   const auth = req.headers.get('authorization') || '';
   if (!auth.startsWith('Bearer ')) return false;
@@ -57,6 +74,8 @@ export default {
     const url = new URL(req.url);
     const path = url.pathname;
     if (req.method === 'OPTIONS') return json(204, {});
+    const db0 = env.DB;
+    if (path.includes('license-requests')) await ensureDeviceColumn(db0);
     let body = {};
     if (req.method === 'POST' || req.method === 'PATCH') {
       try { body = await req.json(); } catch { return err(400, 'بيانات غير صالحة'); }
@@ -119,6 +138,8 @@ export default {
     if (path === '/api/online/license-requests' && req.method === 'POST') {
       if (!s(body.customerName) || !s(body.phone)) return err(400, 'الاسم ورقم الهاتف مطلوبان');
       if (!s(body.packageName)) return err(400, 'اختر الباقة المطلوبة');
+      const deviceCode = normalizeDeviceCode(body.deviceCode);
+      if (!deviceCode) return err(400, 'اكتب رمز جهازك من محاسب بصيغة DEV-XXXX-XXXX، فالترخيص يُربط بجهازك');
       const months = parseInt(body.months) || 0;
       if (months <= 0 || months > 120) return err(400, 'مدة الباقة غير صحيحة');
       const receipt = s(body.receiptImage);
@@ -127,15 +148,15 @@ export default {
       const reqId = id('lreq');
       const tracking = randCode(1, 16).replace(/-/g, '');
       await db.prepare(`INSERT INTO license_requests
-        (id,customer_name,phone,package_name,months,amount,receipt_image,status,tracking_hash,created_at)
-        VALUES (?,?,?,?,?,?,?,'pending',?,?)`)
+        (id,customer_name,phone,package_name,months,amount,receipt_image,device_code,status,tracking_hash,created_at)
+        VALUES (?,?,?,?,?,?,?,?, 'pending',?,?)`)
         .bind(reqId, s(body.customerName), s(body.phone), s(body.packageName),
-          months, s(body.amount), receipt, await sha256(tracking), now()).run();
+          months, s(body.amount), receipt, deviceCode, await sha256(tracking), now()).run();
       return json(201, { success: true, id: reqId, status: 'pending', trackingCode: tracking });
     }
     m = path.match(/^\/api\/online\/license-requests\/([^/]+)$/);
     if (m && req.method === 'GET') {
-      const row = await db.prepare(`SELECT id,customer_name,phone,package_name,months,amount,status,license_code,note,created_at,decided_at
+      const row = await db.prepare(`SELECT id,customer_name,phone,package_name,months,amount,device_code,status,license_code,note,created_at,decided_at
         FROM license_requests WHERE id=? AND tracking_hash=?`)
         .bind(decodeURIComponent(m[1]), await sha256(url.searchParams.get('code') || '')).first();
       if (!row) return err(404, 'الطلب غير موجود أو رقم التتبع خاطئ');
@@ -237,7 +258,7 @@ export default {
 
       if (p === '/license-requests' && req.method === 'GET') {
         const st = url.searchParams.get('status');
-        const cols = 'id,customer_name,phone,package_name,months,amount,status,license_code,note,created_at,decided_at';
+        const cols = 'id,customer_name,phone,package_name,months,amount,device_code,status,license_code,note,created_at,decided_at';
         const rows = st
           ? await db.prepare(`SELECT ${cols} FROM license_requests WHERE status=? ORDER BY created_at DESC LIMIT 500`).bind(st).all()
           : await db.prepare(`SELECT ${cols} FROM license_requests ORDER BY created_at DESC LIMIT 500`).all();
